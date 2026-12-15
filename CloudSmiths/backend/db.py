@@ -1,4 +1,4 @@
-"""SQLite helpers: connection handling, schema creation and tiny migrations."""
+"""SQLite helpers: connection handling, schema creation and in-place migrations."""
 
 import os
 import sqlite3
@@ -12,9 +12,9 @@ SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'schema.s
 def default_database_path():
     """Where the SQLite file lives.
 
-    * ``DATABASE_PATH`` always wins.
-    * On Vercel the deployed bundle is read-only, so only ``/tmp`` is writable.
-      Data kept there is ephemeral (it is lost when the function is recycled).
+    * ``DATABASE_PATH`` always wins (e.g. a mounted volume in Docker).
+    * On Vercel the deployed bundle is read-only, so only ``/tmp`` is writable and the
+      data there is ephemeral.
     * Locally the file goes to ``CloudSmiths/data/`` (git-ignored).
     """
     if os.environ.get('DATABASE_PATH'):
@@ -49,16 +49,39 @@ def init_db(path):
     """Create tables/indexes if missing and apply migrations. Safe to run repeatedly."""
     conn = connect(path)
     try:
+        # Migrate first: the schema creates indexes on columns that older databases lack.
+        _migrate(conn)
         with open(SCHEMA_PATH, encoding='utf-8') as fh:
             conn.executescript(fh.read())
-        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
 
 
+def _columns(conn, table):
+    return {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
+
+
+def _table_exists(conn, table):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,)).fetchone() is not None
+
+
+def _add_column_if_missing(conn, table, column, definition):
+    if _table_exists(conn, table) and column not in _columns(conn, table):
+        conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+
+
 def _migrate(conn):
-    # Databases created by the first version of the app have no receivers.blood_group.
-    receiver_cols = {row['name'] for row in conn.execute('PRAGMA table_info(receivers)')}
-    if 'blood_group' not in receiver_cols:
-        conn.execute('ALTER TABLE receivers ADD COLUMN blood_group TEXT')
+    """Bring databases created by earlier versions up to the current schema.
+
+    Runs before schema.sql. Missing tables are skipped here and created by the schema.
+    """
+    _add_column_if_missing(conn, 'receivers', 'blood_group', 'TEXT')
+    _add_column_if_missing(conn, 'donors', 'is_available', 'INTEGER NOT NULL DEFAULT 1')
+    _add_column_if_missing(conn, 'hospitals', 'address', 'TEXT')
+    _add_column_if_missing(conn, 'hospitals', 'facility_type', "TEXT NOT NULL DEFAULT 'hospital'")
+    # The old one-donor-per-row "requests" table is superseded by blood_requests and
+    # request_responses. Keep its rows under a new name rather than dropping them.
+    if _table_exists(conn, 'requests') and not _table_exists(conn, 'legacy_requests'):
+        conn.execute('ALTER TABLE requests RENAME TO legacy_requests')

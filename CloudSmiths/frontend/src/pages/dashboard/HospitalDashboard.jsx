@@ -4,7 +4,7 @@ import { api } from '../../api/client.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { BLOOD_GROUPS } from '../../lib/constants.js';
 import { useDebounced } from '../../lib/hooks.js';
-import { formatDistance, formatMonth } from '../../lib/format.js';
+import { facilityLabel, formatDistance, formatMonth } from '../../lib/format.js';
 import DashboardHero from '../../components/DashboardHero.jsx';
 import ProfileCard from '../../components/ProfileCard.jsx';
 import { BloodBadge, EmptyState, Spinner, StatCard, Tabs } from '../../components/ui.jsx';
@@ -33,7 +33,7 @@ export default function HospitalDashboard() {
     return () => { cancelled = true; };
   }, [group, debouncedSearch]);
 
-  const totals = data?.totals || { all: 0 };
+  const totals = data?.totals || { available: 0, registered: 0 };
   const donors = data?.donors || [];
   const nearest = donors.length ? formatDistance(donors[0].distance_km) : '—';
 
@@ -43,13 +43,13 @@ export default function HospitalDashboard() {
         icon={Building2}
         eyebrow="Hospital / blood bank"
         title={user.name}
-        subtitle={`Hospital ID ${user.hospital_id} · ${user.contact}`}
+        subtitle={`${facilityLabel(user.facility_type)} · ${user.address} · ${user.contact}`}
         aside={(
           <div className="hero-aside-card">
             <Users size={28} aria-hidden="true" />
             <div>
-              <strong>{totals.all}</strong>
-              <span>donors registered</span>
+              <strong>{totals.available} available</strong>
+              <span>of {totals.registered} registered donors</span>
             </div>
           </div>
         )}
@@ -58,7 +58,7 @@ export default function HospitalDashboard() {
       <div className="stats-grid">
         <StatCard icon={Users} label="Donors in view" value={donors.length} tone="blue" />
         <StatCard icon={MapPin} label="Nearest donor" value={nearest} tone="teal" />
-        <StatCard icon={Droplets} label="Filter" value={group || 'All groups'} tone="rose" />
+        <StatCard icon={Droplets} label="Showing" value={group || 'All groups'} tone="rose" />
       </div>
 
       <Tabs value={tab} onChange={setTab} items={[['donors', 'Donor directory'], ['profile', 'My profile']]} />
@@ -66,12 +66,12 @@ export default function HospitalDashboard() {
       {tab === 'donors' ? (
         <>
           <section className="card">
-            <h2>Donor stock by blood group</h2>
-            <p className="muted">Click a group to filter the directory. Counts cover every registered donor.</p>
+            <h2>Available donors by blood group</h2>
+            <p className="muted">Click a group to filter the directory. Counts are donors who are currently available to give. This is donor availability, not blood bank stock.</p>
             <div className="stock-grid">
               <button type="button" className={`stock-tile ${group === null ? 'is-selected' : ''}`} onClick={() => setGroup(null)}>
-                <span className="stock-value">{totals.all}</span>
-                <span className="stock-label">All donors</span>
+                <span className="stock-value">{totals.available}</span>
+                <span className="stock-label">All available</span>
               </button>
               {BLOOD_GROUPS.map((code) => (
                 <button
@@ -83,7 +83,7 @@ export default function HospitalDashboard() {
                 >
                   <BloodBadge group={code} size="sm" />
                   <span className="stock-value">{totals[code] ?? 0}</span>
-                  <span className="stock-label">donors</span>
+                  <span className="stock-label">available</span>
                 </button>
               ))}
             </div>
@@ -121,6 +121,8 @@ export default function HospitalDashboard() {
                 Try another blood group or clear the search.
               </EmptyState>
             ) : (
+              <>
+              <p className="muted small"><Phone size={13} aria-hidden="true" /> Donor phone numbers are not listed here. They are shared with a requester only when the donor accepts that request.</p>
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
@@ -130,7 +132,6 @@ export default function HospitalDashboard() {
                       <th scope="col">Age</th>
                       <th scope="col">Distance</th>
                       <th scope="col">Last donation</th>
-                      <th scope="col">Contact</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -141,12 +142,12 @@ export default function HospitalDashboard() {
                         <td data-label="Age">{donor.age}</td>
                         <td data-label="Distance"><span className="distance-chip"><MapPin size={13} aria-hidden="true" /> {formatDistance(donor.distance_km)}</span></td>
                         <td data-label="Last donation">{formatMonth(donor.last_donation_month)}</td>
-                        <td data-label="Contact"><a href={`tel:${donor.contact}`} className="inline-link"><Phone size={14} aria-hidden="true" /> {donor.contact}</a></td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </section>
         </>
@@ -156,8 +157,9 @@ export default function HospitalDashboard() {
           <section className="card tips-card">
             <h2>About your listing</h2>
             <ul className="check-list">
-              <li><Building2 size={16} aria-hidden="true" /> The hospital ID is fixed once registered and identifies your blood bank.</li>
-              <li><MapPin size={16} aria-hidden="true" /> Donor distances are measured from the location you set here.</li>
+              <li><Building2 size={16} aria-hidden="true" /> The hospital ID is fixed once registered and identifies your facility.</li>
+              <li><MapPin size={16} aria-hidden="true" /> Donor distances are measured from the address pin you set here.</li>
+              <li><Users size={16} aria-hidden="true" /> Receivers see your facility in “Nearby hospitals”, sorted by distance.</li>
             </ul>
           </section>
         </div>

@@ -122,3 +122,19 @@ export function Tabs({ items, value, onChange }) {
     </div>
   );
 }
+
+export function UrgencyPill({ urgency }) {
+  const labels = { normal: 'Normal', urgent: 'Urgent', critical: 'Critical' };
+  return <span className={`urgency-pill urgency-${urgency}`}>{labels[urgency] || urgency}</span>;
+}
+
+export function Switch({ checked, onChange, label, disabled = false }) {
+  return (
+    <label className={`switch ${disabled ? 'is-disabled' : ''}`}>
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)} />
+      <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>
+      <span className="switch-label">{label}</span>
+    </label>
+  );
+}

@@ -13,15 +13,15 @@ const FEATURES = [
   { icon: Sparkles, title: 'Compatibility-aware matching', text: 'Receivers only see donors whose blood group can safely give to their patient.' },
   { icon: LocateFixed, title: 'Sorted by distance', text: 'Every donor is ranked by how far away they are, so the nearest help comes first.' },
   { icon: MapPin, title: 'Pin-point locations', text: 'Pick your spot on an interactive map, search for a hospital or use your GPS.' },
-  { icon: Clock, title: 'Live request tracking', text: 'Follow each request from pending to accepted, and get contact details once it is confirmed.' },
+  { icon: Clock, title: 'One request, many donors', text: 'Post the group, units, urgency and date once. Every compatible donor nearby is notified, and you see each reply as it comes in.' },
   { icon: ShieldCheck, title: 'Private by default', text: 'Phone numbers and emails are only shared after a donor accepts. Passwords are salted and hashed.' },
-  { icon: Building2, title: 'Blood bank overview', text: 'Hospitals see donor counts per blood group and can filter the donor directory instantly.' },
+  { icon: Building2, title: 'Hospitals and blood banks', text: 'Receivers find facilities nearest to them. Hospitals see how many donors are available for each group.' },
 ];
 
 const STEPS = [
   { title: 'Register in minutes', text: 'Choose your role, add your blood group and drop a pin on the map.' },
   { title: 'Get matched', text: 'The platform lists compatible donors or receivers, sorted by distance.' },
-  { title: 'Send or accept', text: 'Receivers send requests; donors accept or decline with one click.' },
+  { title: 'Notify and accept', text: 'Compatible donors nearby get an alert. They accept or decline with one click.' },
   { title: 'Connect and save lives', text: 'Once accepted, both sides can see each other\'s contact details and coordinate.' },
 ];
 
@@ -33,12 +33,12 @@ const ROLE_CARDS = [
   },
   {
     role: 'receiver', icon: Stethoscope, title: 'Blood receiver', tone: 'blue',
-    points: ['Say which blood group you need', 'See compatible donors by distance', 'Send requests in seconds', 'Track each request’s status'],
+    points: ['Post the blood group, units and urgency', 'Compatible donors nearby are notified', 'See each reply and donor contact once accepted', 'Find hospitals and blood banks near you'],
     cta: 'Register as receiver', to: '/signup/receiver',
   },
   {
     role: 'hospital', icon: Hospital, title: 'Hospital / blood bank', tone: 'teal',
-    points: ['View donors by blood group', 'See how many donors are on record', 'Filter and search the donor directory', 'Reach donors directly'],
+    points: ['Register your facility with its address', 'See available donors by blood group', 'Receivers find you by distance', 'Donor phone numbers stay private until a donor accepts'],
     cta: 'Register hospital', to: '/signup/hospital',
   },
 ];

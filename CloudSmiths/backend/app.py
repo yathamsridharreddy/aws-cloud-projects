@@ -1,9 +1,17 @@
-"""LifeSaver JSON API (Flask).
+"""LifeLink JSON API (Flask).
 
 Run locally from the CloudSmiths directory:
     python -m backend.app          # http://127.0.0.1:8000
 
-On Vercel, ``api/index.py`` exposes ``create_app()`` as the serverless handler.
+Request lifecycle
+-----------------
+1. A recipient creates a blood request (group, units, urgency, needed-by date).
+2. The server matches available, blood-compatible donors within MATCH_RADIUS_KM
+   (nearest first, at most MAX_MATCHES) and creates a pending response for each.
+3. Every matched donor gets an in-app notification and an SNS SMS.
+4. A donor accepts or rejects. Accepting is the donor's consent to share contact details:
+   only then does the recipient receive the donor's phone and location.
+5. Enough acceptances fulfil the request; the recipient can also close it.
 """
 
 import logging
@@ -16,32 +24,41 @@ from flask import Blueprint, Flask, abort, jsonify, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
 from . import db
+from .notifications import create_notification, deliver_sms, map_link
 from .security import ROLES, current_session, hash_password, login_user, require_role, verify_password
 from .validation import (
     BLOOD_GROUPS,
+    MATCH_RADIUS_KM,
+    MAX_MATCHES,
     ValidationError,
+    clean_availability,
+    clean_blood_request,
     clean_donor,
     clean_hospital,
     clean_receiver,
+    clean_request_status,
+    clean_response_status,
     clean_search_blood_group,
     compatible_donor_groups,
     haversine_km,
+    to_e164,
 )
 
-FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'frontend', 'dist')
+CLOUDSMITHS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FRONTEND_DIST = os.path.join(CLOUDSMITHS_DIR, 'frontend', 'dist')
 
 ROLE_TABLE = {'donor': 'donors', 'receiver': 'receivers', 'hospital': 'hospitals'}
 PROFILE_COLUMNS = {
     'donor': ('id', 'name', 'email', 'contact', 'blood_group', 'age', 'latitude', 'longitude',
-              'last_donation_month'),
+              'last_donation_month', 'is_available'),
     'receiver': ('id', 'name', 'email', 'contact', 'hospital_name', 'blood_group', 'latitude',
                  'longitude'),
-    'hospital': ('id', 'hospital_id', 'name', 'email', 'contact', 'latitude', 'longitude'),
+    'hospital': ('id', 'hospital_id', 'name', 'email', 'contact', 'address', 'facility_type',
+                 'latitude', 'longitude'),
 }
-REQUEST_STATUSES = ('pending', 'accepted', 'rejected')
 
 api = Blueprint('api', __name__, url_prefix='/api')
-log = logging.getLogger('lifesaver')
+log = logging.getLogger('lifelink')
 
 
 # ------------------------------------------------------------------ helpers
@@ -53,18 +70,21 @@ def _json_body():
     return data
 
 
-def _row_to_dict(row, columns):
-    return {col: row[col] for col in columns}
-
-
 def _load_profile(role, user_id):
     row = db.get_db().execute(
         f'SELECT * FROM {ROLE_TABLE[role]} WHERE id = ?', (user_id,)).fetchone()
     if row is None:
         return None
-    profile = _row_to_dict(row, PROFILE_COLUMNS[role])
+    profile = {col: row[col] for col in PROFILE_COLUMNS[role]}
+    if role == 'donor':
+        profile['is_available'] = bool(profile['is_available'])
     profile['role'] = role
     return profile
+
+
+def _current_profile(role):
+    _, user_id = current_session()
+    return _load_profile(role, user_id)
 
 
 def _insert(table, values):
@@ -72,6 +92,16 @@ def _insert(table, values):
     placeholders = ', '.join('?' for _ in values)
     db.get_db().execute(
         f'INSERT INTO {table} ({columns}) VALUES ({placeholders})', tuple(values.values()))
+
+
+def _update_profile(role, values):
+    _, user_id = current_session()
+    assignments = ', '.join(f'{col} = ?' for col in values)
+    conn = db.get_db()
+    conn.execute(f'UPDATE {ROLE_TABLE[role]} SET {assignments} WHERE id = ?',
+                 (*values.values(), user_id))
+    conn.commit()
+    return _current_profile(role)
 
 
 def _email_taken(table, email):
@@ -83,10 +113,9 @@ def _distance(lat1, lon1, lat2, lon2):
     return round(haversine_km(lat1, lon1, lat2, lon2), 2)
 
 
-def _current_profile(role):
-    """Profile of the logged-in user, or ``None`` if the account has been deleted."""
-    _, user_id = current_session()
-    return _load_profile(role, user_id)
+def _compatible_sql(group):
+    groups = compatible_donor_groups(group)
+    return f'blood_group IN ({", ".join("?" for _ in groups)})', list(groups)
 
 
 # --------------------------------------------------------------------- auth
@@ -112,11 +141,9 @@ def register(role):
 
     if _email_taken(table, values['email']):
         return jsonify(error='An account with this email already exists.', field='email'), 409
-    if role == 'hospital':
-        exists = db.get_db().execute(
-            'SELECT 1 FROM hospitals WHERE hospital_id = ?', (values['hospital_id'],)).fetchone()
-        if exists:
-            return jsonify(error='This Hospital ID is already registered.', field='hospital_id'), 409
+    if role == 'hospital' and db.get_db().execute(
+            'SELECT 1 FROM hospitals WHERE hospital_id = ?', (values['hospital_id'],)).fetchone():
+        return jsonify(error='This Hospital ID is already registered.', field='hospital_id'), 409
 
     values['password'] = hash_password(values['password'])
     try:
@@ -168,7 +195,7 @@ def me():
     if user_id is None or role not in ROLES:
         return jsonify(user=None)
     profile = _load_profile(role, user_id)
-    if profile is None:  # account was removed while the session was still valid
+    if profile is None:  # account removed while the session was still valid
         session.clear()
         return jsonify(user=None)
     return jsonify(user=profile)
@@ -186,11 +213,17 @@ def donor_profile():
 @require_role('donor')
 def donor_update_profile():
     values = clean_donor(_json_body(), with_password=False)
+    return jsonify(user=_update_profile('donor', values))
+
+
+@api.patch('/donor/availability')
+@require_role('donor')
+def donor_availability():
+    value = clean_availability(_json_body())
     _, user_id = current_session()
-    assignments = ', '.join(f'{col} = ?' for col in values)
-    db.get_db().execute(f'UPDATE donors SET {assignments} WHERE id = ?',
-                        (*values.values(), user_id))
-    db.get_db().commit()
+    conn = db.get_db()
+    conn.execute('UPDATE donors SET is_available = ? WHERE id = ?', (1 if value else 0, user_id))
+    conn.commit()
     return jsonify(user=_current_profile('donor'))
 
 
@@ -199,29 +232,40 @@ def donor_update_profile():
 def donor_requests():
     _, user_id = current_session()
     rows = db.get_db().execute('''
-        SELECT r.id, r.status, r.created_at,
-               rec.name AS receiver_name, rec.hospital_name, rec.blood_group AS needed_blood_group,
-               rec.contact AS receiver_contact, rec.email AS receiver_email,
-               rec.latitude, rec.longitude
-        FROM requests r
+        SELECT rs.id, rs.status, rs.distance_km, rs.created_at, rs.responded_at,
+               r.id AS request_id, r.blood_group, r.units, r.urgency, r.needed_by, r.notes,
+               r.status AS request_status, r.created_at AS requested_at,
+               rec.name AS receiver_name, rec.hospital_name, rec.contact AS receiver_contact,
+               rec.email AS receiver_email
+        FROM request_responses rs
+        JOIN blood_requests r ON r.id = rs.request_id
         JOIN receivers rec ON rec.id = r.receiver_id
-        WHERE r.donor_id = ?
-        ORDER BY r.created_at DESC, r.id DESC
+        WHERE rs.donor_id = ?
+        ORDER BY rs.created_at DESC, rs.id DESC
     ''', (user_id,)).fetchall()
-    me_row = _current_profile('donor')
+
     items = []
     for row in rows:
         item = {
             'id': row['id'],
             'status': row['status'],
+            'distance_km': row['distance_km'],
             'created_at': row['created_at'],
+            'responded_at': row['responded_at'],
             'receiver_name': row['receiver_name'],
             'hospital_name': row['hospital_name'],
-            'needed_blood_group': row['needed_blood_group'],
-            'distance_km': _distance(me_row['latitude'], me_row['longitude'],
-                                     row['latitude'], row['longitude']),
+            'request': {
+                'id': row['request_id'],
+                'blood_group': row['blood_group'],
+                'units': row['units'],
+                'urgency': row['urgency'],
+                'needed_by': row['needed_by'],
+                'notes': row['notes'],
+                'status': row['request_status'],
+                'created_at': row['requested_at'],
+            },
         }
-        # Contact details are shared only once the donor has accepted.
+        # Contact details are only shared once the donor has accepted (consent).
         if row['status'] == 'accepted':
             item['receiver_contact'] = row['receiver_contact']
             item['receiver_email'] = row['receiver_email']
@@ -229,23 +273,66 @@ def donor_requests():
     return jsonify(requests=items)
 
 
-@api.patch('/donor/requests/<int:request_id>')
+@api.patch('/donor/requests/<int:response_id>')
 @require_role('donor')
-def donor_respond(request_id):
-    status = _json_body().get('status')
-    if status not in ('accepted', 'rejected'):
-        raise ValidationError('Status must be "accepted" or "rejected".', 'status')
+def donor_respond(response_id):
+    status = clean_response_status(_json_body().get('status'))
     _, user_id = current_session()
     conn = db.get_db()
-    row = conn.execute('SELECT status FROM requests WHERE id = ? AND donor_id = ?',
-                       (request_id, user_id)).fetchone()
-    if row is None:
-        return jsonify(error='Request not found.'), 404
-    if row['status'] != 'pending':
-        return jsonify(error=f'This request has already been {row["status"]}.'), 409
-    conn.execute('UPDATE requests SET status = ? WHERE id = ?', (status, request_id))
-    conn.commit()
-    return jsonify(id=request_id, status=status)
+    sms = []
+
+    conn.execute('BEGIN IMMEDIATE')  # serialise concurrent accepts for the same request
+    try:
+        row = conn.execute('''
+            SELECT rs.status, rs.request_id, r.status AS request_status, r.units, r.blood_group,
+                   r.receiver_id
+            FROM request_responses rs JOIN blood_requests r ON r.id = rs.request_id
+            WHERE rs.id = ? AND rs.donor_id = ?
+        ''', (response_id, user_id)).fetchone()
+        if row is None:
+            conn.rollback()
+            return jsonify(error='Request not found.'), 404
+        if row['status'] != 'pending':
+            conn.rollback()
+            return jsonify(error=f'You have already {row["status"]} this request.'), 409
+        if row['request_status'] != 'open':
+            conn.rollback()
+            return jsonify(error='This request is no longer open.'), 409
+
+        if status == 'accepted':
+            accepted = conn.execute(
+                "SELECT COUNT(*) FROM request_responses WHERE request_id = ? AND status = 'accepted'",
+                (row['request_id'],)).fetchone()[0]
+            if accepted >= row['units']:
+                conn.rollback()
+                return jsonify(error='Enough donors have already accepted this request.'), 409
+
+            conn.execute("UPDATE request_responses SET status = 'accepted', responded_at = CURRENT_TIMESTAMP"
+                         " WHERE id = ?", (response_id,))
+            if accepted + 1 >= row['units']:
+                conn.execute("UPDATE blood_requests SET status = 'fulfilled' WHERE id = ?",
+                             (row['request_id'],))
+
+            donor = conn.execute('SELECT name, contact, latitude, longitude FROM donors WHERE id = ?',
+                                 (user_id,)).fetchone()
+            receiver = conn.execute('SELECT contact FROM receivers WHERE id = ?',
+                                    (row['receiver_id'],)).fetchone()
+            text = (f'{donor["name"]} ({row["blood_group"]}) accepted your request. '
+                    f'Phone: {donor["contact"]}. Location: {map_link(donor["latitude"], donor["longitude"])}')
+            create_notification(conn, 'receiver', row['receiver_id'], text, link='/dashboard/receiver')
+            phone = to_e164(receiver['contact'])
+            if phone:
+                sms.append((phone, f'LifeLink: a {row["blood_group"]} donor accepted. Call {donor["contact"]}.'))
+        else:
+            conn.execute("UPDATE request_responses SET status = 'rejected', responded_at = CURRENT_TIMESTAMP"
+                         " WHERE id = ?", (response_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    deliver_sms(sms)
+    return jsonify(id=response_id, status=status)
 
 
 # ----------------------------------------------------------------- receiver
@@ -260,121 +347,180 @@ def receiver_profile():
 @require_role('receiver')
 def receiver_update_profile():
     values = clean_receiver(_json_body(), with_password=False)
-    _, user_id = current_session()
-    assignments = ', '.join(f'{col} = ?' for col in values)
-    db.get_db().execute(f'UPDATE receivers SET {assignments} WHERE id = ?',
-                        (*values.values(), user_id))
-    db.get_db().commit()
-    return jsonify(user=_current_profile('receiver'))
+    return jsonify(user=_update_profile('receiver', values))
 
 
 @api.get('/receiver/donors')
 @require_role('receiver')
-def receiver_donors():
-    """Donors sorted by distance. Compatible donors only, unless ``scope=all``."""
+def receiver_search_donors():
+    """Search available donors. Pass ``blood_group`` to see only donors who can give to it."""
     me_row = _current_profile('receiver')
-    _, user_id = current_session()
+    group = clean_search_blood_group(request.args.get('blood_group'))
 
-    scope = request.args.get('scope', 'compatible')
-    blood_filter = clean_search_blood_group(request.args.get('blood_group'))
-    needed = me_row['blood_group']
-    compatible = compatible_donor_groups(needed) if needed else None
-    applied_scope = 'compatible' if (scope == 'compatible' and compatible) else 'all'
+    clauses, params = ['is_available = 1'], []
+    if group:
+        sql, values = _compatible_sql(group)
+        clauses.append(sql)
+        params.extend(values)
 
-    clauses, params = [], [user_id]
-    if applied_scope == 'compatible':
-        clauses.append(f'd.blood_group IN ({", ".join("?" for _ in compatible)})')
-        params.extend(compatible)
-    if blood_filter:
-        clauses.append('d.blood_group = ?')
-        params.append(blood_filter)
-    where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-
-    rows = db.get_db().execute(f'''
-        SELECT d.id, d.name, d.blood_group, d.age, d.latitude, d.longitude,
-               d.last_donation_month, r.status AS request_status
-        FROM donors d
-        LEFT JOIN requests r ON r.donor_id = d.id AND r.receiver_id = ?
-        {where}
-    ''', params).fetchall()
-
+    rows = db.get_db().execute(
+        f'SELECT id, name, blood_group, age, latitude, longitude, last_donation_month '
+        f'FROM donors WHERE {" AND ".join(clauses)}', params).fetchall()
     donors = [{
         'id': row['id'],
         'name': row['name'],
         'blood_group': row['blood_group'],
         'age': row['age'],
         'last_donation_month': row['last_donation_month'],
-        'distance_km': _distance(me_row['latitude'], me_row['longitude'],
-                                 row['latitude'], row['longitude']),
-        'request_status': row['request_status'],
+        'distance_km': _distance(me_row['latitude'], me_row['longitude'], row['latitude'], row['longitude']),
     } for row in rows]
     donors.sort(key=lambda d: d['distance_km'])
-    return jsonify(donors=donors, scope=applied_scope, needed_blood_group=needed,
-                   compatible_groups=list(compatible) if compatible else None)
+    return jsonify(donors=donors[:100], blood_group=group,
+                   compatible_groups=list(compatible_donor_groups(group)) if group else None)
+
+
+@api.get('/receiver/hospitals')
+@require_role('receiver')
+def receiver_hospitals():
+    """Registered hospitals and blood banks near the recipient, nearest first."""
+    me_row = _current_profile('receiver')
+    rows = db.get_db().execute(
+        'SELECT id, name, hospital_id, contact, address, facility_type, latitude, longitude FROM hospitals'
+    ).fetchall()
+    items = [{
+        'id': row['id'],
+        'name': row['name'],
+        'contact': row['contact'],
+        'address': row['address'],
+        'facility_type': row['facility_type'],
+        'latitude': row['latitude'],
+        'longitude': row['longitude'],
+        'distance_km': _distance(me_row['latitude'], me_row['longitude'], row['latitude'], row['longitude']),
+    } for row in rows]
+    items.sort(key=lambda h: h['distance_km'])
+    return jsonify(hospitals=items[:50])
 
 
 @api.post('/receiver/requests')
 @require_role('receiver')
-def receiver_send_request():
-    data = _json_body()
-    donor_id = data.get('donor_id')
-    if isinstance(donor_id, bool) or not isinstance(donor_id, int):
-        try:
-            donor_id = int(donor_id)
-        except (TypeError, ValueError):
-            raise ValidationError('donor_id must be a whole number.', 'donor_id')
-
+def receiver_create_request():
+    payload = clean_blood_request(_json_body())
     _, user_id = current_session()
     me_row = _current_profile('receiver')
     conn = db.get_db()
-    donor = conn.execute('SELECT id, blood_group FROM donors WHERE id = ?', (donor_id,)).fetchone()
-    if donor is None:
-        return jsonify(error='Donor not found.'), 404
+    sql, group_values = _compatible_sql(payload['blood_group'])
+    sms = []
 
-    compatible = compatible_donor_groups(me_row['blood_group']) if me_row['blood_group'] else None
-    if compatible and donor['blood_group'] not in compatible:
-        return jsonify(
-            error=f'{donor["blood_group"]} donors cannot give to {me_row["blood_group"]} patients.'
-        ), 400
-
+    conn.execute('BEGIN IMMEDIATE')
     try:
-        conn.execute('INSERT INTO requests (donor_id, receiver_id) VALUES (?, ?)',
-                     (donor_id, user_id))
+        cursor = conn.execute(
+            '''INSERT INTO blood_requests
+               (receiver_id, blood_group, units, urgency, needed_by, notes, latitude, longitude)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+            (user_id, payload['blood_group'], payload['units'], payload['urgency'],
+             payload['needed_by'], payload['notes'], me_row['latitude'], me_row['longitude']))
+        request_id = cursor.lastrowid
+
+        candidates = conn.execute(
+            f'SELECT id, name, blood_group, contact, latitude, longitude FROM donors '
+            f'WHERE is_available = 1 AND {sql}', group_values).fetchall()
+        matches = []
+        for donor in candidates:
+            km = _distance(me_row['latitude'], me_row['longitude'], donor['latitude'], donor['longitude'])
+            if km <= MATCH_RADIUS_KM:
+                matches.append((km, donor))
+        matches.sort(key=lambda item: item[0])
+        matches = matches[:MAX_MATCHES]
+
+        urgent = payload['urgency'] != 'normal'
+        for km, donor in matches:
+            conn.execute('INSERT INTO request_responses (request_id, donor_id, distance_km) VALUES (?, ?, ?)',
+                         (request_id, donor['id'], km))
+            text = (f'{"URGENT: " if urgent else ""}{payload["units"]} unit(s) of {payload["blood_group"]} needed at '
+                    f'{me_row["hospital_name"]}, about {km:.1f} km away. Open LifeLink to accept or decline.')
+            create_notification(conn, 'donor', donor['id'], text, link='/dashboard/donor')
+            phone = to_e164(donor['contact'])
+            if phone:
+                sms.append((phone, f'LifeLink: {text}'))
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.rollback()
-        return jsonify(error='You have already sent a request to this donor.'), 409
-    return jsonify(message='Request sent.', donor_id=donor_id), 201
+        raise
+
+    deliver_sms(sms)
+    return jsonify(id=request_id, matched=len(matches),
+                   message=(f'Request created. {len(matches)} compatible donor(s) nearby were notified.'
+                            if matches else
+                            'Request created, but no compatible donors are available within '
+                            f'{MATCH_RADIUS_KM:.0f} km right now.')), 201
 
 
 @api.get('/receiver/requests')
 @require_role('receiver')
 def receiver_requests():
     _, user_id = current_session()
-    rows = db.get_db().execute('''
-        SELECT r.id, r.status, r.created_at, d.id AS donor_id, d.name AS donor_name,
-               d.blood_group AS donor_blood_group, d.contact AS donor_contact,
-               d.email AS donor_email, d.last_donation_month
-        FROM requests r
-        JOIN donors d ON d.id = r.donor_id
+    conn = db.get_db()
+    requests_rows = conn.execute(
+        'SELECT * FROM blood_requests WHERE receiver_id = ? ORDER BY created_at DESC, id DESC',
+        (user_id,)).fetchall()
+    response_rows = conn.execute('''
+        SELECT rs.id, rs.request_id, rs.status, rs.distance_km, rs.responded_at,
+               d.id AS donor_id, d.name, d.blood_group, d.contact, d.email, d.latitude, d.longitude
+        FROM request_responses rs
+        JOIN donors d ON d.id = rs.donor_id
+        JOIN blood_requests r ON r.id = rs.request_id
         WHERE r.receiver_id = ?
-        ORDER BY r.created_at DESC, r.id DESC
+        ORDER BY rs.distance_km
     ''', (user_id,)).fetchall()
-    items = []
-    for row in rows:
+
+    by_request = {}
+    for row in response_rows:
         item = {
             'id': row['id'],
             'status': row['status'],
-            'created_at': row['created_at'],
-            'donor_id': row['donor_id'],
-            'donor_name': row['donor_name'],
-            'donor_blood_group': row['donor_blood_group'],
+            'distance_km': row['distance_km'],
+            'donor_name': row['name'],
+            'donor_blood_group': row['blood_group'],
         }
-        if row['status'] == 'accepted':
-            item['donor_contact'] = row['donor_contact']
-            item['donor_email'] = row['donor_email']
-        items.append(item)
+        if row['status'] == 'accepted':  # shared only after the donor's consent (acceptance)
+            item.update(donor_contact=row['contact'], donor_email=row['email'],
+                        donor_location=map_link(row['latitude'], row['longitude']))
+        by_request.setdefault(row['request_id'], []).append(item)
+
+    items = []
+    for row in requests_rows:
+        responses = by_request.get(row['id'], [])
+        items.append({
+            'id': row['id'],
+            'blood_group': row['blood_group'],
+            'units': row['units'],
+            'urgency': row['urgency'],
+            'needed_by': row['needed_by'],
+            'notes': row['notes'],
+            'status': row['status'],
+            'created_at': row['created_at'],
+            'accepted_count': sum(1 for r in responses if r['status'] == 'accepted'),
+            'pending_count': sum(1 for r in responses if r['status'] == 'pending'),
+            'responses': responses,
+        })
     return jsonify(requests=items)
+
+
+@api.patch('/receiver/requests/<int:request_id>')
+@require_role('receiver')
+def receiver_update_request(request_id):
+    status = clean_request_status(_json_body().get('status'))
+    _, user_id = current_session()
+    conn = db.get_db()
+    row = conn.execute('SELECT status FROM blood_requests WHERE id = ? AND receiver_id = ?',
+                       (request_id, user_id)).fetchone()
+    if row is None:
+        return jsonify(error='Request not found.'), 404
+    if row['status'] != 'open':
+        return jsonify(error=f'This request is already {row["status"]}.'), 409
+    conn.execute('UPDATE blood_requests SET status = ? WHERE id = ?', (status, request_id))
+    conn.commit()
+    return jsonify(id=request_id, status=status)
 
 
 # ----------------------------------------------------------------- hospital
@@ -389,53 +535,78 @@ def hospital_profile():
 @require_role('hospital')
 def hospital_update_profile():
     values = clean_hospital(_json_body(), with_password=False)
-    _, user_id = current_session()
-    assignments = ', '.join(f'{col} = ?' for col in values)
-    db.get_db().execute(f'UPDATE hospitals SET {assignments} WHERE id = ?',
-                        (*values.values(), user_id))
-    db.get_db().commit()
-    return jsonify(user=_current_profile('hospital'))
+    return jsonify(user=_update_profile('hospital', values))
 
 
 @api.get('/hospital/donors')
 @require_role('hospital')
 def hospital_donors():
+    """Available donors by blood group. Contact details are deliberately not included:
+    they reach a requester only through the donor's acceptance of a request."""
     me_row = _current_profile('hospital')
-    blood_filter = clean_search_blood_group(request.args.get('blood_group'))
+    group = clean_search_blood_group(request.args.get('blood_group'))
     search = (request.args.get('q') or '').strip()[:100]
     conn = db.get_db()
 
-    clauses, params = [], []
-    if blood_filter:
+    clauses, params = ['is_available = 1'], []
+    if group:
         clauses.append('blood_group = ?')
-        params.append(blood_filter)
+        params.append(group)
     if search:
         escaped = search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         clauses.append("name LIKE ? ESCAPE '\\'")
         params.append(f'%{escaped}%')
-    where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
 
-    rows = conn.execute(f'''
-        SELECT id, name, blood_group, age, contact, latitude, longitude, last_donation_month
-        FROM donors {where}
-    ''', params).fetchall()
+    rows = conn.execute(
+        f'SELECT id, name, blood_group, age, latitude, longitude, last_donation_month '
+        f'FROM donors WHERE {" AND ".join(clauses)}', params).fetchall()
     donors = [{
         'id': row['id'],
         'name': row['name'],
         'blood_group': row['blood_group'],
         'age': row['age'],
-        'contact': row['contact'],
         'last_donation_month': row['last_donation_month'],
-        'distance_km': _distance(me_row['latitude'], me_row['longitude'],
-                                 row['latitude'], row['longitude']),
+        'distance_km': _distance(me_row['latitude'], me_row['longitude'], row['latitude'], row['longitude']),
     } for row in rows]
     donors.sort(key=lambda d: d['distance_km'])
 
-    counts = {group: 0 for group in BLOOD_GROUPS}
-    for row in conn.execute('SELECT blood_group, COUNT(*) AS n FROM donors GROUP BY blood_group'):
+    counts = {code: 0 for code in BLOOD_GROUPS}
+    for row in conn.execute('SELECT blood_group, COUNT(*) AS n FROM donors WHERE is_available = 1 '
+                            'GROUP BY blood_group'):
         if row['blood_group'] in counts:
             counts[row['blood_group']] = row['n']
-    return jsonify(donors=donors, totals={'all': sum(counts.values()), **counts})
+    registered = conn.execute('SELECT COUNT(*) FROM donors').fetchone()[0]
+    return jsonify(donors=donors[:200],
+                   totals={'available': sum(counts.values()), 'registered': registered, **counts})
+
+
+# ------------------------------------------------------------ notifications
+
+@api.get('/notifications')
+def notifications_list():
+    role, user_id = current_session()
+    if user_id is None:
+        return jsonify(error='Please log in first.'), 401
+    conn = db.get_db()
+    rows = conn.execute(
+        'SELECT id, message, link, created_at, read_at FROM notifications '
+        'WHERE user_role = ? AND user_id = ? ORDER BY id DESC LIMIT 30', (role, user_id)).fetchall()
+    unread = conn.execute(
+        'SELECT COUNT(*) FROM notifications WHERE user_role = ? AND user_id = ? AND read_at IS NULL',
+        (role, user_id)).fetchone()[0]
+    return jsonify(notifications=[dict(row) for row in rows], unread=unread)
+
+
+@api.post('/notifications/read')
+def notifications_mark_read():
+    role, user_id = current_session()
+    if user_id is None:
+        return jsonify(error='Please log in first.'), 401
+    conn = db.get_db()
+    conn.execute('UPDATE notifications SET read_at = CURRENT_TIMESTAMP '
+                 'WHERE user_role = ? AND user_id = ? AND read_at IS NULL', (role, user_id))
+    conn.commit()
+    return jsonify(unread=0)
 
 
 # -------------------------------------------------------------- app factory
@@ -457,14 +628,14 @@ def create_app(config=None):
 
     if not os.environ.get('SECRET_KEY') and not app.config.get('TESTING'):
         log.warning('SECRET_KEY is not set; using a random key. Sessions reset on restart '
-                    'and will not be shared between serverless instances.')
+                    'and will not be shared between replicas.')
 
     db.init_db(app.config['DATABASE'])
     app.teardown_appcontext(db.close_db)
     app.register_blueprint(api)
 
-    # When the React build exists, serve it from the same origin so one URL shows the
-    # whole site. On Vercel the static build is served by the CDN and this is skipped.
+    # Serve the React build from the same origin when it exists (single-port deployments,
+    # Docker). On Vercel the CDN serves the static build and this branch is not used.
     if os.path.isdir(FRONTEND_DIST):
         @app.get('/', defaults={'path': ''})
         @app.get('/<path:path>')

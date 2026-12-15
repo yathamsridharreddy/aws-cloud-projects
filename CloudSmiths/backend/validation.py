@@ -22,6 +22,15 @@ EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 PHONE_RE = re.compile(r'^\+?[0-9][0-9 \-]{6,14}$')
 HOSPITAL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9\-]{2,19}$')
 MONTH_RE = re.compile(r'^\d{4}-(0[1-9]|1[0-2])$')
+DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+URGENCY_LEVELS = ('normal', 'urgent', 'critical')
+FACILITY_TYPES = ('hospital', 'blood_bank')
+MAX_UNITS = 10
+
+# Matching rules for new blood requests.
+MATCH_RADIUS_KM = 50.0
+MAX_MATCHES = 25
 
 EARTH_RADIUS_KM = 6371.0
 
@@ -160,7 +169,7 @@ def clean_receiver(data, *, with_password):
         'name': _text(data, 'name', 'Full name', min_len=2, max_len=100),
         'contact': _contact(data),
         'hospital_name': _text(data, 'hospital_name', 'Hospital / clinic name', min_len=2, max_len=150),
-        'blood_group': _blood_group(data, label='Blood group needed'),
+        'blood_group': _blood_group(data, label='Usual blood group', required=False),
         'latitude': _coordinate(data, 'latitude', 90, 'Latitude'),
         'longitude': _coordinate(data, 'longitude', 180, 'Longitude'),
     }
@@ -171,9 +180,14 @@ def clean_receiver(data, *, with_password):
 
 
 def clean_hospital(data, *, with_password):
+    facility_type = str(data.get('facility_type') or 'hospital').strip()
+    if facility_type not in FACILITY_TYPES:
+        raise ValidationError('Choose Hospital or Blood bank.', 'facility_type')
     cleaned = {
         'name': _text(data, 'name', 'Hospital name', min_len=2, max_len=150),
         'contact': _contact(data),
+        'address': _text(data, 'address', 'Address', min_len=5, max_len=255),
+        'facility_type': facility_type,
         'latitude': _coordinate(data, 'latitude', 90, 'Latitude'),
         'longitude': _coordinate(data, 'longitude', 180, 'Longitude'),
     }
@@ -195,3 +209,81 @@ def clean_search_blood_group(value):
     if value not in BLOOD_GROUPS:
         raise ValidationError(f'Unknown blood group “{value}”.', 'blood_group')
     return value
+
+
+def _date(data, key, label):
+    value = _text(data, key, label, max_len=10, required=False)
+    if value is None:
+        return None
+    if not DATE_RE.match(value):
+        raise ValidationError(f'{label} must be a date (YYYY-MM-DD).', key)
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise ValidationError(f'{label} is not a valid date.', key)
+    if parsed < date.today():
+        raise ValidationError(f'{label} cannot be in the past.', key)
+    return value
+
+
+def clean_blood_request(data):
+    units_raw = data.get('units')
+    try:
+        units = int(units_raw)
+    except (TypeError, ValueError):
+        raise ValidationError('Units must be a whole number.', 'units')
+    if not 1 <= units <= MAX_UNITS:
+        raise ValidationError(f'Units must be between 1 and {MAX_UNITS}.', 'units')
+
+    urgency = str(data.get('urgency') or '').strip().lower()
+    if urgency not in URGENCY_LEVELS:
+        raise ValidationError('Choose an urgency: normal, urgent or critical.', 'urgency')
+
+    return {
+        'blood_group': _blood_group(data, label='Blood group needed'),
+        'units': units,
+        'urgency': urgency,
+        'needed_by': _date(data, 'needed_by', 'Needed by date'),
+        'notes': _text(data, 'notes', 'Notes', max_len=500, required=False),
+    }
+
+
+def clean_availability(data):
+    value = data.get('is_available')
+    if not isinstance(value, bool):
+        raise ValidationError('is_available must be true or false.', 'is_available')
+    return value
+
+
+def clean_response_status(value):
+    if value not in ('accepted', 'rejected'):
+        raise ValidationError('Status must be "accepted" or "rejected".', 'status')
+    return value
+
+
+def clean_request_status(value):
+    if value not in ('fulfilled', 'cancelled'):
+        raise ValidationError('Status must be "fulfilled" or "cancelled".', 'status')
+    return value
+
+
+def to_e164(raw, default_country='91'):
+    """Normalise a phone number for SMS. Returns None if it cannot be made valid.
+
+    Indian 10-digit numbers ("98765 43210") and "0"-prefixed forms get +91 added.
+    """
+    text = (raw or '').strip()
+    if text.startswith('+'):
+        digits = re.sub(r'\D', '', text)
+        number = '+' + digits
+    else:
+        digits = re.sub(r'\D', '', text)
+        if len(digits) == 10:
+            number = f'+{default_country}{digits}'
+        elif len(digits) == 11 and digits.startswith('0'):
+            number = f'+{default_country}{digits[1:]}'
+        elif len(digits) == 12 and digits.startswith(default_country):
+            number = f'+{digits}'
+        else:
+            return None
+    return number if 8 <= len(number) - 1 <= 15 else None

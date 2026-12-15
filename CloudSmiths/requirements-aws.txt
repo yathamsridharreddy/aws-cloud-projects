@@ -1,0 +1,3 @@
+-r requirements.txt
+# Only needed when AWS_SNS_ENABLED=1 (SMS through Amazon SNS).
+boto3==1.45.0

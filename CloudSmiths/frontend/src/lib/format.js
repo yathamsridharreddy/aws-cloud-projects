@@ -66,5 +66,25 @@ export function donationEligibility(yearMonth) {
 }
 
 export function statusLabel(status) {
-  return { pending: 'Pending', accepted: 'Accepted', rejected: 'Declined' }[status] || status;
+  return { pending: 'Pending', accepted: 'Accepted', rejected: 'Declined', open: 'Open',
+    fulfilled: 'Fulfilled', cancelled: 'Cancelled' }[status] || status;
+}
+
+export function facilityLabel(type) {
+  return type === 'blood_bank' ? 'Blood bank' : 'Hospital';
+}
+
+export const URGENCY_LABEL = { normal: 'Normal', urgent: 'Urgent', critical: 'Critical' };
+
+/** Today as YYYY-MM-DD in local time (for date inputs' min value). */
+export function todayIso() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+export function formatDay(value) {
+  if (!value) return 'Any day';
+  const [year, month, day] = value.split('-').map(Number);
+  return new Date(year, month - 1, day).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }

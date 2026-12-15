@@ -5,7 +5,7 @@ import LocationPicker from '../LocationPicker.jsx';
 export const ROLE_KEYS = {
   donor: ['name', 'contact', 'age', 'blood_group', 'last_donation_month', 'latitude', 'longitude'],
   receiver: ['name', 'contact', 'hospital_name', 'blood_group', 'latitude', 'longitude'],
-  hospital: ['name', 'contact', 'latitude', 'longitude'],
+  hospital: ['name', 'contact', 'address', 'facility_type', 'latitude', 'longitude'],
 };
 
 /** Shared helper: builds `{ [name]: value }` patches for controlled inputs. */
@@ -74,8 +74,8 @@ function ReceiverFields({ values, onChange, errors }) {
           <input className="input" type="text" maxLength={150} required {...b('hospital_name')} />
         </Field>
       </div>
-      <Field label="Blood group needed" error={errors.blood_group}
-        hint="Donors are matched by which blood groups can safely give to this one.">
+      <Field label="Usual blood group (optional)" error={errors.blood_group}
+        hint="Optional. Helps us pre-filter the donor list; you choose the group for each request.">
         <BloodGroupPicker value={values.blood_group || null} onChange={(group) => onChange({ blood_group: group })} />
       </Field>
       <LocationField values={values} onChange={onChange} errors={errors} />
@@ -100,7 +100,17 @@ function HospitalFields({ values, onChange, errors, showHospitalId }) {
         <Field id="contact" label="Contact number" error={errors.contact}>
           <input className="input" type="tel" autoComplete="tel" placeholder="0866 2222222" required {...b('contact')} />
         </Field>
+        <Field id="facility_type" label="Type" error={errors.facility_type}>
+          <select className="input" {...b('facility_type')}>
+            <option value="hospital">Hospital</option>
+            <option value="blood_bank">Blood bank</option>
+          </select>
+        </Field>
       </div>
+      <Field id="address" label="Address" error={errors.address}
+        hint="Shown to receivers looking for nearby help.">
+        <input className="input" type="text" autoComplete="street-address" maxLength={255} required {...b('address')} />
+      </Field>
       <LocationField values={values} onChange={onChange} errors={errors} />
     </>
   );

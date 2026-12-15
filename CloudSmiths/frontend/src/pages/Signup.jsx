@@ -10,13 +10,14 @@ import RoleFields, { ROLE_KEYS } from '../components/forms/RoleFields.jsx';
 const ROLE_ICONS = { donor: HandHeart, receiver: Stethoscope, hospital: Building2 };
 const ROLE_INTRO = {
   donor: 'Share your blood group and location. We will invite you to help when a compatible patient is nearby.',
-  receiver: 'Tell us the blood group you need and where you are. We will show compatible donors by distance.',
-  hospital: 'Register your blood bank or hospital to see donor availability by blood group.',
+  receiver: 'Post a request with the blood group, units and urgency you need. Compatible donors nearby are notified.',
+  hospital: 'Register your hospital or blood bank so receivers can find you, and see donors available by blood group.',
 };
 
 const INITIAL = {
   name: '', email: '', password: '', contact: '', age: '', blood_group: '',
-  last_donation_month: '', hospital_name: '', hospital_id: '', latitude: '', longitude: '',
+  last_donation_month: '', hospital_name: '', hospital_id: '', address: '', facility_type: 'hospital',
+  latitude: '', longitude: '',
 };
 
 export default function Signup() {

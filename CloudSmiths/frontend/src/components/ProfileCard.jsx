@@ -3,7 +3,7 @@ import { Pencil, Save, X } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
-import { formatMonth } from '../lib/format.js';
+import { facilityLabel, formatMonth } from '../lib/format.js';
 import RoleFields, { ROLE_KEYS } from './forms/RoleFields.jsx';
 import { Spinner } from './ui.jsx';
 
@@ -20,6 +20,9 @@ function toFormValues(user) {
   if (user.role === 'receiver') {
     return { ...base, hospital_name: user.hospital_name, blood_group: user.blood_group || '' };
   }
+  if (user.role === 'hospital') {
+    return { ...base, address: user.address || '', facility_type: user.facility_type || 'hospital' };
+  }
   return base;
 }
 
@@ -33,7 +36,7 @@ function summaryRows(user) {
     rows.push(['Hospital / clinic', user.hospital_name], ['Blood group needed', user.blood_group || 'Not set']);
   }
   if (user.role === 'hospital') {
-    rows.push(['Hospital ID', user.hospital_id]);
+    rows.push(['Hospital ID', user.hospital_id], ['Type', facilityLabel(user.facility_type)], ['Address', user.address]);
   }
   rows.push(['Location', `${Number(user.latitude).toFixed(4)}, ${Number(user.longitude).toFixed(4)}`]);
   return rows;
