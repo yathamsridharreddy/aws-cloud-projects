@@ -1,5 +1,5 @@
-
-# Database files
+# Local database files (created at runtime, never committed)
+data/
 *.db
 *.sqlite
 *.sqlite3
@@ -7,20 +7,19 @@
 # Python
 __pycache__/
 *.pyc
-*.pyo
-*.pyd
-.Python
 venv/
-env/
-*.egg-info/
+.venv/
+.pytest_cache/
 
-# IDE
+# Node / build output
+node_modules/
+frontend/dist/
+
+# Environment & IDE/OS noise
+.env
+.env.*
+!.env.example
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# OS
 .DS_Store
 Thumbs.db
-
