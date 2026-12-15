@@ -16,6 +16,14 @@ function hasCoords(lat, lng) {
   return lat !== '' && lat !== null && lat !== undefined && lng !== '' && lng !== null && lng !== undefined;
 }
 
+// The public OpenStreetMap tile servers block many embedded/preview origins
+// ("Access blocked", HTTP 403), so the default basemap is CARTO's Voyager style
+// (also OSM data). Override with VITE_MAP_TILE_URL / VITE_MAP_TILE_ATTRIBUTION.
+const TILE_URL = import.meta.env.VITE_MAP_TILE_URL
+  || 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+const TILE_ATTRIBUTION = import.meta.env.VITE_MAP_TILE_ATTRIBUTION
+  || '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
+
 const round6 = (n) => Math.round(n * 1e6) / 1e6;
 
 function ClickToPick({ onPick }) {
@@ -149,10 +157,7 @@ export default function LocationPicker({ value, onChange, error }) {
           scrollWheelZoom={false}
           className="map"
         >
-          <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-          />
+          <TileLayer attribution={TILE_ATTRIBUTION} url={TILE_URL} maxZoom={19} />
           <ClickToPick onPick={(lat, lng) => pick(lat, lng)} />
           <FlyTo target={focus.target} token={focus.token} />
           {picked && (
@@ -179,7 +184,7 @@ export default function LocationPicker({ value, onChange, error }) {
           <>
             <p className="location-address">
               <MapPin size={16} aria-hidden="true" />
-              <span>{address || 'Address lookup pending…'}</span>
+              <span>{address || 'Pin set — address name unavailable right now'}</span>
             </p>
             <p className="location-coords">{Number(latitude).toFixed(5)}, {Number(longitude).toFixed(5)}</p>
           </>

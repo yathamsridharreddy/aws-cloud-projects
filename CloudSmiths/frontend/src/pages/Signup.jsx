@@ -48,7 +48,10 @@ function SignupForm({ role }) {
   async function handleSubmit(event) {
     event.preventDefault();
     if (!hasLocation) {
-      setErrors({ latitude: 'Pick your location on the map or use your current location.' });
+      const message = 'Please pick your location: click the map, search for a place, or use your current location.';
+      setErrors({ latitude: message });
+      toast.error(message);
+      document.querySelector('.location-picker')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
     if (!consent) {
