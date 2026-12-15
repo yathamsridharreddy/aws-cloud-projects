@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 from datetime import timedelta
 
-from flask import Blueprint, Flask, jsonify, request, session
+from flask import Blueprint, Flask, abort, jsonify, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
 from . import db
@@ -27,6 +27,8 @@ from .validation import (
     compatible_donor_groups,
     haversine_km,
 )
+
+FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'frontend', 'dist')
 
 ROLE_TABLE = {'donor': 'donors', 'receiver': 'receivers', 'hospital': 'hospitals'}
 PROFILE_COLUMNS = {
@@ -460,6 +462,18 @@ def create_app(config=None):
     db.init_db(app.config['DATABASE'])
     app.teardown_appcontext(db.close_db)
     app.register_blueprint(api)
+
+    # When the React build exists, serve it from the same origin so one URL shows the
+    # whole site. On Vercel the static build is served by the CDN and this is skipped.
+    if os.path.isdir(FRONTEND_DIST):
+        @app.get('/', defaults={'path': ''})
+        @app.get('/<path:path>')
+        def spa(path):
+            if path == 'api' or path.startswith('api/'):
+                abort(404)
+            if path and os.path.isfile(os.path.join(FRONTEND_DIST, path)):
+                return send_from_directory(FRONTEND_DIST, path)
+            return send_from_directory(FRONTEND_DIST, 'index.html')
 
     @app.errorhandler(ValidationError)
     def handle_validation(exc):
